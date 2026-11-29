@@ -1,0 +1,862 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>線上候位抽號</title>
+  <link rel="preconnect" href="https://www.gstatic.com" crossorigin />
+  <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin />
+  <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js" />
+  <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js" />
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif; -webkit-tap-highlight-color: transparent; }
+    html, body { margin: 0; padding: 0; min-height: 100dvh; background: #f6f1e9; color: #3e2c23; }
+    body {
+      padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+      display: flex;
+      flex-direction: column;
+    }
+    /* 後台開啟時鎖定整頁視窗，禁止外層與卡片本身滑動 */
+    body.admin-locked {
+      height: 100dvh;
+      max-height: 100dvh;
+      overflow: hidden;
+      overscroll-behavior: none;
+    }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      margin: auto;
+      background: #fffdf9;
+      border: 1px solid #e6d8c3;
+      border-radius: clamp(16px, 3vw, 24px);
+      padding: clamp(18px, 4vw, 32px);
+      box-shadow: 0 12px 32px rgba(74, 53, 37, 0.07);
+      transition: max-width 0.2s ease, padding 0.2s ease;
+    }
+    /* 平板與較大螢幕：前台適度放大寬度與字距，保持卡片感而非整頁鋪滿 */
+    @media (min-width: 600px) {
+      .card:not(.admin-mode) {
+        max-width: 500px;
+        padding: 32px 36px;
+      }
+    }
+    @media (min-width: 900px) {
+      .card:not(.admin-mode) {
+        max-width: 540px;
+        padding: 36px 40px;
+      }
+    }
+    /* 後台模式：依裝置尺寸自動調整寬高並固定在畫面中央，卡片不可滑動 */
+    .card.admin-mode {
+      width: 100%;
+      max-width: min(860px, 100%);
+      height: 100%;
+      max-height: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      overscroll-behavior: none;
+      padding: clamp(16px, 3vw, 28px);
+    }
+    @media (min-width: 768px) {
+      .card.admin-mode {
+        max-width: min(760px, 92vw);
+        padding: 26px 30px;
+      }
+    }
+    @media (min-width: 1024px) {
+      .card.admin-mode {
+        max-width: 880px;
+        padding: 28px 34px;
+      }
+    }
+    .admin-panel {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .admin-top-fixed {
+      flex-shrink: 0;
+    }
+    .admin-scroll-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      font-size: clamp(13px, 1.8vw, 15px);
+      line-height: 1.6;
+      padding-right: 4px;
+    }
+
+    /* 小螢幕手機自適應 */
+    @media (max-width: 375px) {
+      .card { padding: 16px; border-radius: 16px; }
+      .queue-num { font-size: 46px; }
+      h1 { font-size: 20px; }
+      button { padding: 12px; font-size: 15px; }
+    }
+    h1, h2 { margin: 0 0 8px; color: #4a3525; }
+    h1 { font-size: 22px; }
+    p.sub { margin: 0 0 20px; color: #7a6656; font-size: 14px; }
+    label { display: block; margin-bottom: 6px; font-weight: 600; font-size: 14px; color: #5a4332; }
+    input { width: 100%; padding: 12px 14px; font-size: 16px; background: #fcf9f4; color: #3e2c23; border: 1px solid #d9cbb8; border-radius: 10px; margin-bottom: 16px; }
+    input:focus { outline: none; border-color: #6f4e37; background: #fff; }
+    button { width: 100%; padding: 14px; font-size: 16px; font-weight: 700; color: #fffdf9; background: #6f4e37; border: none; border-radius: 12px; cursor: pointer; }
+    button:hover { background: #5c402d; }
+    button:disabled { background: #bfa897; cursor: not-allowed; }
+    .ticket { display: none; text-align: center; }
+    .queue-num { font-size: 56px; font-weight: 800; color: #6f4e37; margin: 12px 0; }
+    .info-box { background: #f5eee4; border: 1px solid #e6dac8; border-radius: 12px; padding: 14px; text-align: left; margin: 16px 0; font-size: 15px; line-height: 1.7; color: #4a3525; }
+    .status-badge { display: inline-block; padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: 14px; background: #f3e5cf; color: #7c5328; }
+    .status-called { background: #6f4e37; color: #fffdf9; animation: pulse 1s infinite; }
+    .alert-banner { display: none; margin-top: 16px; padding: 16px; border-radius: 12px; background: #6f4e37; color: #fffdf9; font-weight: 700; font-size: 18px; }
+    .wait-count-box { background: #efe6d8; color: #5c402d; border: 1px solid #e0d2be; border-radius: 10px; padding: 10px 14px; font-size: 14px; font-weight: 600; margin-bottom: 16px; text-align: center; }
+    .refresh-tip { margin-top: 12px; font-size: 13px; color: #7a6656; line-height: 1.5; }
+    .secondary-btn { margin-top: 10px; padding: 10px; font-size: 14px; background: #ece3d5; color: #4a3525; }
+    .secondary-btn:hover { background: #e1d5c3; }
+    .admin-toast { display: none; margin-bottom: 12px; padding: 12px 14px; border-radius: 10px; background: #efe5d5; border: 1px solid #d7c3a8; color: #4a3525; font-size: 14px; font-weight: 700; }
+    .login-card { display: none; margin-top: 12px; }
+    .modal-backdrop { display: none; position: fixed; inset: 0; background: rgba(46, 32, 21, 0.55); z-index: 9999; align-items: center; justify-content: center; padding: 20px; }
+    .modal-box { position: relative; width: 100%; max-width: 360px; background: #fffdf9; border: 1px solid #e6dac8; border-radius: 18px; padding: 26px 22px 22px; box-shadow: 0 12px 32px rgba(46, 32, 21, 0.25); text-align: center; }
+    .modal-close-btn { position: absolute; top: 10px; right: 12px; width: 32px; height: 32px; padding: 0; border-radius: 50%; background: transparent; color: #8c7b6e; font-size: 20px; font-weight: 600; line-height: 32px; display: flex; align-items: center; justify-content: center; }
+    .modal-close-btn:hover { background: #f2eadf; color: #4a3525; }
+    .modal-title { margin: 0 0 8px; font-size: 18px; font-weight: 800; color: #4a3525; }
+    .modal-desc { margin: 0 0 18px; font-size: 14px; color: #6e5949; line-height: 1.5; }
+    .modal-actions { display: flex; gap: 10px; }
+    @keyframes pulse { 0% { transform: scale(1); } 50% { transform: scale(1.04); } 100% { transform: scale(1); } }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div id="formView">
+      <h1>現場候位抽號</h1>
+      <p class="sub">請輸入電話號碼與用餐人數，取得候位號碼。</p>
+      <p class="sub" style="margin-top: -12px;">若需查詢號碼牌請再次輸入</p>
+      <div id="formAheadCount" class="wait-count-box">目前候位：... 組</div>
+      <form id="queueForm">
+        <label for="phone">電話號碼</label>
+        <input id="phone" type="tel" inputmode="numeric" maxlength="10" pattern="\d{10}" placeholder="請輸入10位數字，例如：0912345678" required />
+
+        <label for="partySize">用餐人數</label>
+        <input id="partySize" type="number" min="1" max="30" placeholder="例如：2" required />
+
+        <button id="submitBtn" type="submit">立即抽號</button>
+      </form>
+    </div>
+
+    <div id="ticketView" class="ticket">
+      <div style="font-size: 14px; color: #666;">您的候位號碼</div>
+      <div id="queueNumber" class="queue-num">--</div>
+      <div id="statusBadge" class="status-badge">等待叫號中</div>
+
+      <div class="info-box">
+        <div><strong>電話號碼：</strong><span id="displayPhone"></span></div>
+        <div><strong>用餐人數：</strong><span id="displayPartySize"></span> 位</div>
+        <div><strong>抽號時間：</strong><span id="displayCreatedTime"></span></div>
+      </div>
+
+      <div id="calledAlert" class="alert-banner">
+        🔔 已輪到您的號碼，請前往櫃檯入座！
+      </div>
+      <div id="ticketAheadCount" class="wait-count-box" style="margin-top: 14px;">您前方目前還有：計算中...</div>
+      <div class="refresh-tip">若叫號狀態未即時顯示，請下拉或點選下方按鈕刷新查看最新資料。</div>
+      <button id="refreshTicketBtn" type="button" class="secondary-btn">立即刷新狀態</button>
+    </div>
+
+    <div id="adminLoginView" class="login-card">
+      <h2 style="margin: 0 0 12px; font-size: 18px;">後台登入</h2>
+      <form id="adminLoginForm" autocomplete="on">
+        <label for="adminAccount">管理帳號</label>
+        <input id="adminAccount" name="username" type="text" value="pawnz" autocomplete="username" required />
+
+        <label for="adminPassword">後台密碼</label>
+        <input id="adminPassword" name="password" type="password" autocomplete="current-password" placeholder="請輸入後台密碼" required />
+
+        <button type="submit">登入後台</button>
+        <button id="cancelLoginBtn" type="button" class="secondary-btn">返回抽號頁</button>
+      </form>
+    </div>
+
+    <div id="adminView" class="admin-panel">
+      <div class="admin-top-fixed">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px;">
+          <h2 style="margin: 0; font-size: clamp(17px, 2.4vw, 21px);">候位資料</h2>
+          <div style="display: flex; gap: 6px; flex-shrink: 0;">
+            <button id="testSoundBtn" type="button" style="width: auto; padding: 7px 12px; font-size: 13px; background: #6f4e37;">🔔 測試音效</button>
+            <button id="clearAllBtn" type="button" style="width: auto; padding: 7px 14px; font-size: 13px; background: #a64b3b;">清除資料</button>
+          </div>
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 12px; text-align: center;">
+          <span id="adminSummaryBadge" style="background: #efe6d8; color: #5c402d; border: 1px solid #e0d2be; border-radius: 999px; padding: 5px 6px; font-size: clamp(11px, 1.6vw, 13px); font-weight: 700; white-space: nowrap;">候位 0組/0人</span>
+          <span id="adminSeatedBadge" style="background: #dcfce7; color: #15803d; border: 1px solid #bbf7d0; border-radius: 999px; padding: 5px 6px; font-size: clamp(11px, 1.6vw, 13px); font-weight: 700; white-space: nowrap;">入座 0組/0人</span>
+          <span id="adminSkippedBadge" style="background: #fee2e2; color: #dc2626; border: 1px solid #fecaca; border-radius: 999px; padding: 5px 6px; font-size: clamp(11px, 1.6vw, 13px); font-weight: 700; white-space: nowrap;">過號 0組/0人</span>
+        </div>
+        <div id="adminNewAlert" class="admin-toast"></div>
+      </div>
+      <div id="adminQueueList" class="admin-scroll-list"></div>
+    </div>
+
+    <div id="callModalBackdrop" class="modal-backdrop">
+      <div class="modal-box">
+        <button id="modalCloseBtn" type="button" class="modal-close-btn" aria-label="關閉">×</button>
+        <div id="callModalTitle" class="modal-title">叫號確認</div>
+        <div id="callModalDesc" class="modal-desc">請確認此組客人狀態</div>
+        <div class="modal-actions">
+          <button id="modalSeatedBtn" type="button" style="background: #5c7a52; padding: 12px; font-size: 15px;">已入座</button>
+          <button id="modalNotifiedBtn" type="button" style="background: #6f4e37; padding: 12px; font-size: 15px;">已通知</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="adminTriggerWrap" style="display: none; text-align: right; margin-top: 14px;">
+      <span id="adminTrigger" title="後台" style="display: inline-flex; align-items: center; color: #b5a392; cursor: pointer; user-select: none;">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+      </span>
+    </div>
+  </div>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
+    import {
+      getFirestore,
+      collection, doc, onSnapshot, updateDoc, deleteDoc, setDoc,
+      serverTimestamp, query, where, orderBy, getDocs, runTransaction
+    } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
+
+    const firebaseConfig = {
+      apiKey: "畫面上的_apiKey",
+      authDomain: "pawnz-222bd.firebaseapp.com",
+      projectId: "pawnz-222bd",
+      storageBucket: "pawnz-222bd.firebasestorage.app",
+      messagingSenderId: "1011814162615",
+      appId: "1:1011814162615:web:c39f2909b3e240dbbc6d32"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const db = getFirestore(app);
+    const queueCol = collection(db, "queues");
+
+    let allQueuesCache = [];
+
+    let activeTicketDocRef = null;
+    let activeTicketNumber = null;
+    let adminInitialized = false;
+    let isAdminViewOpen = false;
+    const knownAdminDocIds = new Set();
+
+    function updateAheadDisplays() {
+      const validWaiting = allQueuesCache.filter(
+        (item) =>
+          item.id !== "_counter" &&
+          !item.isDuplicate &&
+          item.status !== "seated" &&
+          item.status !== "skipped"
+      );
+
+      const formAheadEl = document.getElementById("formAheadCount");
+      if (formAheadEl) {
+        formAheadEl.textContent = `目前前方候位：${validWaiting.length} 組`;
+      }
+
+      const validRows = allQueuesCache.filter(
+        (item) => item.id !== "_counter" && !item.isDuplicate && item.status !== "duplicate"
+      );
+
+      const adminSummaryEl = document.getElementById("adminSummaryBadge");
+      if (adminSummaryEl) {
+        const totalPeople = validWaiting.reduce((sum, item) => sum + (Number(item.partySize) || 0), 0);
+        adminSummaryEl.textContent = `候位 ${validWaiting.length}組/${totalPeople}人`;
+      }
+
+      const adminSeatedEl = document.getElementById("adminSeatedBadge");
+      if (adminSeatedEl) {
+        const seatedRows = validRows.filter((item) => item.status === "seated");
+        const seatedPeople = seatedRows.reduce((sum, item) => sum + (Number(item.partySize) || 0), 0);
+        adminSeatedEl.textContent = `入座 ${seatedRows.length}組/${seatedPeople}人`;
+      }
+
+      const adminSkippedEl = document.getElementById("adminSkippedBadge");
+      if (adminSkippedEl) {
+        const skippedRows = validRows.filter((item) => item.status === "skipped");
+        const skippedPeople = skippedRows.reduce((sum, item) => sum + (Number(item.partySize) || 0), 0);
+        adminSkippedEl.textContent = `過號 ${skippedRows.length}組/${skippedPeople}人`;
+      }
+
+      const ticketAheadEl = document.getElementById("ticketAheadCount");
+      if (ticketAheadEl && activeTicketNumber !== null) {
+        const aheadCount = validWaiting.filter(
+          (item) => Number(item.queueNumber) < Number(activeTicketNumber)
+        ).length;
+        ticketAheadEl.textContent = `您前方目前還有：${aheadCount} 組`;
+      }
+    }
+
+    // 單一主監聽：同時供應「目前候位數」、「重複電話快取」與「後台清單」，開啟後台免重新連線
+    const qAllLive = query(queueCol, orderBy("queueNumber", "asc"));
+    onSnapshot(qAllLive, (snap) => {
+      const rows = [];
+      let hasNewQueueItem = false;
+
+      snap.docChanges().forEach((change) => {
+        const d = change.doc;
+        if (d.id === "_counter") return;
+        const data = d.data();
+        if (change.type === "added" && !data.isDuplicate && data.status !== "duplicate") {
+          if (isAdminViewOpen && adminInitialized && !knownAdminDocIds.has(d.id)) {
+            const numStr = String(data.queueNumber || 0).padStart(2, "0");
+            showAdminNewAlert(`🔔 新候位：${numStr} 號（${data.partySize || 0} 位，${data.phone || ""}）`);
+            hasNewQueueItem = true;
+          }
+          knownAdminDocIds.add(d.id);
+        }
+      });
+
+      snap.forEach((d) => {
+        if (d.id === "_counter") return;
+        const data = d.data();
+        if (data.isDuplicate || data.status === "duplicate") return;
+        rows.push({ id: d.id, ref: d.ref, ...data });
+      });
+
+      allQueuesCache = rows;
+      currentAdminItems = rows;
+
+      updateAheadDisplays();
+      if (isAdminViewOpen) {
+        adminInitialized = true;
+        renderAdminList(rows);
+        if (hasNewQueueItem) {
+          requestAnimationFrame(() => {
+            adminQueueList.scrollTo({
+              top: adminQueueList.scrollHeight,
+              behavior: "smooth"
+            });
+          });
+        }
+      }
+    });
+
+    const formView = document.getElementById("formView");
+    const ticketView = document.getElementById("ticketView");
+    const queueForm = document.getElementById("queueForm");
+    const submitBtn = document.getElementById("submitBtn");
+    const phoneInput = document.getElementById("phone");
+    const adminTrigger = document.getElementById("adminTrigger");
+    const adminView = document.getElementById("adminView");
+    const adminQueueList = document.getElementById("adminQueueList");
+    const adminTriggerWrap = document.getElementById("adminTriggerWrap");
+    const clearAllBtn = document.getElementById("clearAllBtn");
+
+    // 請在這裡自行修改後台密碼
+    const ADMIN_PASSCODE = "880126";
+    const counterDocRef = doc(db, "queues", "_counter");
+    let currentAdminItems = [];
+
+    phoneInput.addEventListener("input", () => {
+      phoneInput.value = phoneInput.value.replace(/\D/g, "").slice(0, 10);
+    });
+
+    function formatTimeStr(raw) {
+      if (!raw) return "-";
+      const dateObj = typeof raw.toDate === "function" ? raw.toDate() : new Date(raw);
+      if (Number.isNaN(dateObj.getTime())) return "-";
+      return dateObj.toLocaleTimeString("zh-TW", {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false
+      });
+    }
+
+    const callModalBackdrop = document.getElementById("callModalBackdrop");
+    const callModalTitle = document.getElementById("callModalTitle");
+    const callModalDesc = document.getElementById("callModalDesc");
+    const modalSeatedBtn = document.getElementById("modalSeatedBtn");
+    const modalNotifiedBtn = document.getElementById("modalNotifiedBtn");
+    let pendingCallItem = null;
+
+    function openCallChoiceModal(item) {
+      pendingCallItem = item;
+      const numStr = String(item.queueNumber || 0).padStart(2, "0");
+      callModalTitle.textContent = `叫號：${numStr} 號（${item.partySize || 0} 位）`;
+      callModalDesc.textContent = `電話：${item.phone || "-"}，請選擇目前處理狀態：`;
+      callModalBackdrop.style.display = "flex";
+    }
+
+    function closeCallChoiceModal() {
+      pendingCallItem = null;
+      callModalBackdrop.style.display = "none";
+    }
+
+    document.getElementById("modalCloseBtn").addEventListener("click", closeCallChoiceModal);
+
+    modalSeatedBtn.addEventListener("click", () => {
+      if (!pendingCallItem) return;
+      const targetId = pendingCallItem.id;
+      closeCallChoiceModal();
+
+      const localTarget = currentAdminItems.find((r) => r.id === targetId);
+      if (localTarget) {
+        localTarget.status = "seated";
+        renderAdminList(currentAdminItems);
+        updateAheadDisplays();
+      }
+
+      updateDoc(doc(db, "queues", targetId), { status: "seated" }).catch((err) => {
+        alert("更新失敗，請稍後再試：" + err.message);
+      });
+    });
+
+    modalNotifiedBtn.addEventListener("click", () => {
+      if (!pendingCallItem) return;
+      const targetId = pendingCallItem.id;
+      closeCallChoiceModal();
+
+      const localTarget = currentAdminItems.find((r) => r.id === targetId);
+      if (localTarget) {
+        localTarget.status = "called";
+        localTarget.phoneCalled = false;
+        renderAdminList(currentAdminItems);
+      }
+
+      updateDoc(doc(db, "queues", targetId), {
+        status: "called",
+        phoneCalled: false
+      }).catch((err) => {
+        alert("更新失敗，請稍後再試：" + err.message);
+      });
+    });
+
+    function renderAdminList(items) {
+      if (!items.length) {
+        adminQueueList.innerHTML = "<div style='color:#666; padding: 12px 0;'>目前沒有候位資料</div>";
+        return;
+      }
+
+      adminQueueList.innerHTML = items.map((item) => {
+        const numStr = String(item.queueNumber || 0).padStart(2, "0");
+        const createdStr = formatTimeStr(item.clickedAt || item.createdAt);
+        let statusLabel = "等待中";
+        let statusColor = "#d97706";
+        if (item.status === "seated") {
+          statusLabel = "已入座";
+          statusColor = "#15803d";
+        } else if (item.status === "skipped") {
+          statusLabel = "過號";
+          statusColor = "#dc2626";
+        } else if (item.status === "called") {
+          statusLabel = "已叫號";
+          statusColor = "#1d4ed8";
+        }
+
+        let actionButtonsHtml = "";
+        if (item.status === "waiting") {
+          actionButtonsHtml = `
+            <button type="button" data-action="call" data-id="${item.id}" data-num="${item.queueNumber}" style="width: auto; padding: 6px 12px; font-size: 12px; background: #6f4e37;">叫號</button>
+          `;
+        } else if (item.status === "called" && !item.phoneCalled) {
+          actionButtonsHtml = `
+            <button type="button" data-action="phoneNotify" data-id="${item.id}" data-phone="${item.phone || ""}" style="width: auto; padding: 6px 10px; font-size: 12px; background: #b87a3d;">電話通知</button>
+            <button type="button" data-action="skipped" data-id="${item.id}" style="width: auto; padding: 6px 10px; font-size: 12px; background: #8c7b6e;">過號</button>
+          `;
+        } else if (item.status === "called" && item.phoneCalled) {
+          actionButtonsHtml = `
+            <button type="button" data-action="seated" data-id="${item.id}" style="width: auto; padding: 6px 10px; font-size: 12px; background: #5c7a52;">已入座</button>
+            <button type="button" data-action="skipped" data-id="${item.id}" style="width: auto; padding: 6px 10px; font-size: 12px; background: #8c7b6e;">過號</button>
+          `;
+        }
+
+        return `
+          <div style="padding: 10px 0; border-bottom: 1px solid #eadfce; display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+            <div>
+              <div><strong>${numStr} 號</strong>｜${item.partySize || 0} 位｜<span style="color:${statusColor}; font-weight:700;">${statusLabel}</span></div>
+              <div style="font-size: 12px; color: #7a6656;">電話：${item.phone || "-"}｜時間：${createdStr}</div>
+            </div>
+            <div style="display: flex; gap: 6px; flex-shrink: 0;">
+              ${actionButtonsHtml}
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    adminQueueList.addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-action]");
+      if (!btn) return;
+
+      const action = btn.dataset.action;
+      const targetId = btn.dataset.id;
+      const targetNum = Number(btn.dataset.num || 0);
+
+      if (action === "call") {
+        const waitingBefore = currentAdminItems
+          .filter((row) => row.id !== targetId && Number(row.queueNumber) < targetNum && row.status === "waiting")
+          .sort((a, b) => Number(a.queueNumber) - Number(b.queueNumber));
+
+        if (waitingBefore.length > 0) {
+          const waitingListText = waitingBefore
+            .map((r) => `${String(r.queueNumber).padStart(2, "0")} 號（${r.partySize || 0} 位）`)
+            .join("、");
+          const confirmed = confirm(
+            `⚠️ 跳號提醒：前面還有尚未叫號的等待名單：${waitingListText}。\n確定要直接叫 ${String(targetNum).padStart(2, "0")} 號嗎？`
+          );
+          if (!confirmed) return;
+        }
+
+        const targetItem = currentAdminItems.find((row) => row.id === targetId);
+        if (targetItem) {
+          openCallChoiceModal(targetItem);
+        }
+      } else if (action === "phoneNotify") {
+        const phoneToCall = (btn.dataset.phone || "").trim();
+        if (phoneToCall) {
+          const dialLink = document.createElement("a");
+          dialLink.href = `tel:${phoneToCall}`;
+          dialLink.style.display = "none";
+          document.body.appendChild(dialLink);
+          dialLink.click();
+          dialLink.remove();
+        }
+        if (phoneToCall && navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(phoneToCall).catch(() => {});
+        }
+        await updateDoc(doc(db, "queues", targetId), { phoneCalled: true });
+      } else if (action === "seated") {
+        const localTarget = currentAdminItems.find((r) => r.id === targetId);
+        if (localTarget) {
+          localTarget.status = "seated";
+          renderAdminList(currentAdminItems);
+          updateAheadDisplays();
+        }
+        updateDoc(doc(db, "queues", targetId), { status: "seated" }).catch((err) => {
+          alert("更新失敗，請稍後再試：" + err.message);
+        });
+      } else if (action === "skipped") {
+        const localTarget = currentAdminItems.find((r) => r.id === targetId);
+        if (localTarget) {
+          localTarget.status = "skipped";
+          renderAdminList(currentAdminItems);
+          updateAheadDisplays();
+        }
+        updateDoc(doc(db, "queues", targetId), { status: "skipped" }).catch((err) => {
+          alert("更新失敗，請稍後再試：" + err.message);
+        });
+      }
+    });
+
+    clearAllBtn.addEventListener("click", async () => {
+      const ok = confirm("確定要清除所有候位資料並將號碼歸零嗎？下次抽號將從 01 號開始。");
+      if (!ok) return;
+
+      clearAllBtn.disabled = true;
+      clearAllBtn.textContent = "清除中...";
+      try {
+        const snap = await getDocs(queueCol);
+        const deletions = [];
+        snap.forEach((d) => {
+          if (d.id !== "_counter") {
+            deletions.push(deleteDoc(d.ref));
+          }
+        });
+        await Promise.all(deletions);
+        await setDoc(counterDocRef, { lastNumber: 0 }, { merge: true });
+        alert("已清除所有候位資料，號碼已歸零。");
+      } catch (err) {
+        alert("清除失敗：" + err.message);
+      } finally {
+        clearAllBtn.disabled = false;
+        clearAllBtn.textContent = "清除資料";
+      }
+    });
+
+    const adminLoginView = document.getElementById("adminLoginView");
+    const adminLoginForm = document.getElementById("adminLoginForm");
+    const adminPasswordInput = document.getElementById("adminPassword");
+    const cancelLoginBtn = document.getElementById("cancelLoginBtn");
+    const adminNewAlert = document.getElementById("adminNewAlert");
+    let alertTimer = null;
+
+    function showAdminNewAlert(text) {
+      adminNewAlert.textContent = text;
+      adminNewAlert.style.display = "block";
+      playBeep();
+      if (alertTimer) clearTimeout(alertTimer);
+      alertTimer = setTimeout(() => {
+        adminNewAlert.style.display = "none";
+      }, 6000);
+    }
+
+    function openAdminDashboard() {
+      document.body.classList.add("admin-locked");
+      document.querySelector(".card").classList.add("admin-mode");
+      formView.style.display = "none";
+      ticketView.style.display = "none";
+      adminLoginView.style.display = "none";
+      adminTriggerWrap.style.display = "none";
+      adminView.style.display = "flex";
+
+      isAdminViewOpen = true;
+      adminInitialized = true;
+      currentAdminItems = allQueuesCache;
+      renderAdminList(allQueuesCache);
+    }
+
+    adminTrigger.addEventListener("click", () => {
+      formView.style.display = "none";
+      ticketView.style.display = "none";
+      adminView.style.display = "none";
+      adminTriggerWrap.style.display = "none";
+      adminLoginView.style.display = "block";
+      adminPasswordInput.focus();
+    });
+
+    cancelLoginBtn.addEventListener("click", () => {
+      document.body.classList.remove("admin-locked");
+      document.querySelector(".card").classList.remove("admin-mode");
+      adminLoginView.style.display = "none";
+      adminTriggerWrap.style.display = "block";
+      if (activeTicketDocRef) {
+        ticketView.style.display = "block";
+      } else {
+        formView.style.display = "block";
+      }
+    });
+
+    adminLoginForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const inputPass = adminPasswordInput.value;
+      if (inputPass !== ADMIN_PASSCODE) {
+        alert("密碼錯誤");
+        adminPasswordInput.select();
+        return;
+      }
+      openAdminDashboard();
+    });
+
+    // 專屬後台網址參數判斷：網址帶 ?pawnz=880126 才開啟後台（加到主畫面也會保留此網址）
+    const urlParams = new URLSearchParams(window.location.search);
+    const adminParam = urlParams.get("pawnz");
+    if (adminParam !== null) {
+      if (adminParam === ADMIN_PASSCODE) {
+        openAdminDashboard();
+      } else {
+        formView.style.display = "none";
+        adminLoginView.style.display = "block";
+      }
+    }
+
+    let sharedAudioCtx = null;
+    function unlockAudio() {
+      try {
+        // 讓 iOS / iPadOS Safari 將音效視為媒體播放，避免被控制中心靜音鍵擋掉
+        if (navigator.audioSession && navigator.audioSession.type !== "playback") {
+          navigator.audioSession.type = "playback";
+        }
+        if (!sharedAudioCtx) {
+          sharedAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (sharedAudioCtx.state === "suspended") {
+          sharedAudioCtx.resume();
+        }
+        // 播放 1 幀極短無聲緩衝，徹底喚醒 iPadOS Safari 音效硬體
+        const silentBuf = sharedAudioCtx.createBuffer(1, 1, 22050);
+        const src = sharedAudioCtx.createBufferSource();
+        src.buffer = silentBuf;
+        src.connect(sharedAudioCtx.destination);
+        src.start(0);
+      } catch (e) {}
+    }
+    document.addEventListener("touchstart", unlockAudio, { passive: true });
+    document.addEventListener("touchend", unlockAudio, { passive: true });
+    document.addEventListener("click", unlockAudio, { passive: true });
+    document.addEventListener("keydown", unlockAudio, { passive: true });
+
+    function playBeep() {
+      try {
+        unlockAudio();
+        if (!sharedAudioCtx) return;
+        const now = sharedAudioCtx.currentTime;
+        // 連響兩聲（叮－咚）比單聲 0.35 秒更容易在店裡聽到
+        [880, 1174.66].forEach((freq, idx) => {
+          const osc = sharedAudioCtx.createOscillator();
+          const gain = sharedAudioCtx.createGain();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(freq, now + idx * 0.18);
+          gain.gain.setValueAtTime(0.6, now + idx * 0.18);
+          gain.gain.exponentialRampToValueAtTime(0.01, now + idx * 0.18 + 0.28);
+          osc.connect(gain);
+          gain.connect(sharedAudioCtx.destination);
+          osc.start(now + idx * 0.18);
+          osc.stop(now + idx * 0.18 + 0.28);
+        });
+        if (navigator.vibrate) {
+          navigator.vibrate([200, 100, 200]);
+        }
+      } catch (e) {}
+    }
+
+    document.getElementById("testSoundBtn").addEventListener("click", () => {
+      playBeep();
+    });
+
+    function attachTicketListeners(docRef, initialData) {
+      document.getElementById("queueNumber").textContent = String(initialData.queueNumber || 0).padStart(2, "0");
+      document.getElementById("displayPhone").textContent = initialData.phone;
+      document.getElementById("displayPartySize").textContent = initialData.partySize;
+      document.getElementById("displayCreatedTime").textContent = formatTimeStr(initialData.createdAt);
+      formView.style.display = "none";
+      ticketView.style.display = "block";
+
+      let notified = false;
+      onSnapshot(docRef, (docSnap) => {
+        if (!docSnap.exists()) return;
+        const data = docSnap.data();
+        document.getElementById("queueNumber").textContent = String(data.queueNumber || 0).padStart(2, "0");
+        document.getElementById("displayPartySize").textContent = data.partySize;
+        if (data.createdAt) {
+          document.getElementById("displayCreatedTime").textContent = formatTimeStr(data.createdAt);
+        }
+
+        const badge = document.getElementById("statusBadge");
+        const alertBox = document.getElementById("calledAlert");
+
+        if (data.status === "called") {
+          badge.textContent = "已叫號（請至櫃檯）";
+          badge.className = "status-badge status-called";
+          badge.style.background = "";
+          badge.style.color = "";
+          alertBox.style.display = "block";
+          if (!notified) {
+            notified = true;
+            playBeep();
+            if (navigator.vibrate) {
+              try { navigator.vibrate([300, 150, 300]); } catch (e) {}
+            }
+          }
+        } else if (data.status === "seated") {
+          badge.textContent = "已入座";
+          badge.className = "status-badge";
+          badge.style.background = "#e4edd9";
+          badge.style.color = "#4e6e44";
+          alertBox.style.display = "none";
+        } else if (data.status === "skipped") {
+          badge.textContent = "已過號";
+          badge.className = "status-badge";
+          badge.style.background = "#f6e0dc";
+          badge.style.color = "#a64b3b";
+          alertBox.style.display = "none";
+        } else {
+          badge.textContent = "等待叫號中";
+          badge.className = "status-badge";
+          badge.style.background = "";
+          badge.style.color = "";
+          alertBox.style.display = "none";
+        }
+      });
+
+      activeTicketDocRef = docRef;
+      activeTicketNumber = initialData.queueNumber || 0;
+      updateAheadDisplays();
+    }
+
+    document.getElementById("refreshTicketBtn").addEventListener("click", () => {
+      updateAheadDisplays();
+      location.reload();
+    });
+
+    queueForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const phone = document.getElementById("phone").value.trim();
+      const partySize = parseInt(document.getElementById("partySize").value, 10);
+      if (!phone || !partySize) return;
+      if (!/^\d{10}$/.test(phone)) {
+        alert("請輸入正確的 10 位數字電話號碼");
+        phoneInput.focus();
+        return;
+      }
+
+      submitBtn.disabled = true;
+      submitBtn.textContent = "正在為您取號...";
+
+      try {
+        // 優先從已預載的快取比對（秒判斷），若尚未載入才補查 Firestore
+        let existingData = allQueuesCache.find(
+          (item) =>
+            item.id !== "_counter" &&
+            !item.isDuplicate &&
+            String(item.phone || "").trim() === phone &&
+            (item.status === "waiting" || item.status === "called")
+        );
+
+        if (!existingData) {
+          const activeSnap = await getDocs(
+            query(queueCol, where("phone", "==", phone), where("status", "in", ["waiting", "called"]))
+          );
+          const existingDoc = activeSnap.docs.find((d) => d.id !== "_counter" && !d.data().isDuplicate);
+          if (existingDoc) {
+            existingData = { id: existingDoc.id, ref: existingDoc.ref, ...existingDoc.data() };
+          }
+        }
+
+        if (existingData) {
+          const oldSize = Number(existingData.partySize || 0);
+          if (oldSize === partySize) {
+            attachTicketListeners(existingData.ref, existingData);
+            return;
+          }
+
+          attachTicketListeners(existingData.ref, existingData);
+          const wantUpdate = confirm(
+            `此電話已有號碼 ${String(existingData.queueNumber || 0).padStart(2, "0")} 號（原 ${oldSize} 位），是否要將用餐人數修改為 ${partySize} 位？`
+          );
+          if (wantUpdate) {
+            await updateDoc(existingData.ref, { partySize });
+          }
+          return;
+        }
+
+        const clickedAtMs = Date.now();
+        const newDocRef = doc(queueCol);
+
+        const queueNumber = await runTransaction(db, async (transaction) => {
+          const counterSnap = await transaction.get(counterDocRef);
+          const currentNum = counterSnap.exists() ? (counterSnap.data().lastNumber || 0) : 0;
+          const nextNum = currentNum + 1;
+
+          transaction.set(counterDocRef, { lastNumber: nextNum }, { merge: true });
+          transaction.set(newDocRef, {
+            queueNumber: nextNum,
+            phone,
+            partySize,
+            status: "waiting",
+            printed: false,
+            createdAt: serverTimestamp(),
+            clickedAt: clickedAtMs
+          });
+          return nextNum;
+        });
+
+        attachTicketListeners(newDocRef, {
+          queueNumber,
+          phone,
+          partySize,
+          status: "waiting",
+          createdAt: clickedAtMs
+        });
+      } catch (err) {
+        alert("送出失敗，請稍後再試：" + err.message);
+        submitBtn.disabled = false;
+        submitBtn.textContent = "立即抽號";
+      }
+    });
+  </script>
+</body>
+</html>
