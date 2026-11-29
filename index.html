@@ -7,8 +7,8 @@
   <meta name="apple-mobile-web-app-title" content="候位抽號" />
   <meta name="theme-color" content="#6f4e37" />
   <title>線上候位抽號</title>
-  <link rel="icon" type="image/jpeg" href="./logo.jpg" />
-  <link id="appleTouchIconLink" rel="apple-touch-icon" sizes="180x180" href="./logo.jpg" />
+  <link rel="icon" type="image/png" href="./logo.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./logo.png" />
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin />
   <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin />
   <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js" />
@@ -229,33 +229,6 @@
   </div>
 
   <script type="module">
-    // 讀取 logo.jpg 並自動轉為 iOS 主畫面最穩定的 512x512 PNG 圖標
-    (function prepareAppleLogoIcon() {
-      try {
-        const img = new Image();
-        img.onload = () => {
-          const size = 512;
-          const canvas = document.createElement("canvas");
-          canvas.width = size;
-          canvas.height = size;
-          const ctx = canvas.getContext("2d");
-
-          ctx.fillStyle = "#fffdf9";
-          ctx.fillRect(0, 0, size, size);
-
-          // 依比例置中裁切滿版，避免長方形 Logo 變形
-          const scale = Math.max(size / img.width, size / img.height);
-          const w = img.width * scale;
-          const h = img.height * scale;
-          ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
-
-          const appleIcon = document.getElementById("appleTouchIconLink");
-          if (appleIcon) appleIcon.href = canvas.toDataURL("image/png");
-        };
-        img.src = "./logo.jpg";
-      } catch (e) {}
-    })();
-
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
     import {
       getFirestore,
