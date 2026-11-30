@@ -133,6 +133,16 @@
     .modal-title { margin: 0 0 8px; font-size: 18px; font-weight: 800; color: #4a3525; }
     .modal-desc { margin: 0 0 18px; font-size: 14px; color: #6e5949; line-height: 1.5; }
     .modal-actions { display: flex; gap: 10px; }
+    .new-item-blink {
+      animation: newRowBlink 0.9s ease-in-out infinite;
+      border-radius: 10px;
+      padding-left: 8px !important;
+      padding-right: 8px !important;
+    }
+    @keyframes newRowBlink {
+      0%, 100% { background-color: rgba(217, 119, 6, 0.22); }
+      50% { background-color: rgba(217, 119, 6, 0.04); }
+    }
     @keyframes pulse { 0% { transform: scale(1); } 50% { transform: scale(1.04); } 100% { transform: scale(1); } }
   </style>
 </head>
@@ -241,13 +251,13 @@
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
     import {
-      getFirestore,
+      initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
       collection, doc, onSnapshot, updateDoc, deleteDoc, setDoc,
-      serverTimestamp, query, where, orderBy, getDocs, runTransaction
+      serverTimestamp, query, orderBy, getDocs, runTransaction
     } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
 
     const firebaseConfig = {
-      apiKey: "畫面上的_apiKey",
+      apiKey: "AIzaSyBYwohUmNbBSyryg-_UD6RP7hr09E2nZnE",
       authDomain: "pawnz-222bd.firebaseapp.com",
       projectId: "pawnz-222bd",
       storageBucket: "pawnz-222bd.firebasestorage.app",
@@ -256,34 +266,35 @@
     };
 
     const app = initializeApp(firebaseConfig);
-    const db = getFirestore(app);
+    const db = initializeFirestore(app, {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager()
+      })
+    });
     const queueCol = collection(db, "queues");
+    const counterDocRef = doc(db, "queues", "_counter");
 
     let allQueuesCache = [];
+    let counterCache = {};
+    let todayNotifiedMark = "";
 
     let activeTicketDocRef = null;
     let activeTicketNumber = null;
+    let unsubscribeActiveTicket = null;
     let adminInitialized = false;
     let isAdminViewOpen = false;
     const knownAdminDocIds = new Set();
+    const newHighlightUntilMap = new Map();
 
     function updateAheadDisplays() {
       const validWaiting = allQueuesCache.filter(
-        (item) =>
-          item.id !== "_counter" &&
-          !item.isDuplicate &&
-          item.status !== "seated" &&
-          item.status !== "skipped"
+        (item) => item.status !== "seated" && item.status !== "skipped"
       );
 
       const formAheadEl = document.getElementById("formAheadCount");
       if (formAheadEl) {
         formAheadEl.textContent = `目前前方候位：${validWaiting.length} 組`;
       }
-
-      const validRows = allQueuesCache.filter(
-        (item) => item.id !== "_counter" && !item.isDuplicate && item.status !== "duplicate"
-      );
 
       const adminSummaryEl = document.getElementById("adminSummaryBadge");
       if (adminSummaryEl) {
@@ -293,14 +304,14 @@
 
       const adminSeatedEl = document.getElementById("adminSeatedBadge");
       if (adminSeatedEl) {
-        const seatedRows = validRows.filter((item) => item.status === "seated");
+        const seatedRows = allQueuesCache.filter((item) => item.status === "seated");
         const seatedPeople = seatedRows.reduce((sum, item) => sum + (Number(item.partySize) || 0), 0);
         adminSeatedEl.textContent = `入座 ${seatedRows.length}組/${seatedPeople}人`;
       }
 
       const adminSkippedEl = document.getElementById("adminSkippedBadge");
       if (adminSkippedEl) {
-        const skippedRows = validRows.filter((item) => item.status === "skipped");
+        const skippedRows = allQueuesCache.filter((item) => item.status === "skipped");
         const skippedPeople = skippedRows.reduce((sum, item) => sum + (Number(item.partySize) || 0), 0);
         adminSkippedEl.textContent = `過號 ${skippedRows.length}組/${skippedPeople}人`;
       }
@@ -322,20 +333,24 @@
 
       snap.docChanges().forEach((change) => {
         const d = change.doc;
-        if (d.id === "_counter") return;
         const data = d.data();
         if (change.type === "added" && !data.isDuplicate && data.status !== "duplicate") {
           if (isAdminViewOpen && adminInitialized && !knownAdminDocIds.has(d.id)) {
             const numStr = String(data.queueNumber || 0).padStart(2, "0");
             showAdminNewAlert(`🔔 新候位：${numStr} 號（${data.partySize || 0} 位，${data.phone || ""}）`);
             hasNewQueueItem = true;
+            newHighlightUntilMap.set(d.id, Date.now() + 10000);
+            setTimeout(() => {
+              newHighlightUntilMap.delete(d.id);
+              const rowEl = adminQueueList.querySelector(`[data-row-id="${d.id}"]`);
+              if (rowEl) rowEl.classList.remove("new-item-blink");
+            }, 10000);
           }
           knownAdminDocIds.add(d.id);
         }
       });
 
       snap.forEach((d) => {
-        if (d.id === "_counter") return;
         const data = d.data();
         if (data.isDuplicate || data.status === "duplicate") return;
         rows.push({ id: d.id, ref: d.ref, ...data });
@@ -359,6 +374,19 @@
       }
     });
 
+    let hasLoadedCounterOnce = false;
+    // 獨立監聽 _counter 文件，即時同步清除與通知狀態（避免被 orderBy("queueNumber") 過濾掉）
+    onSnapshot(counterDocRef, (docSnap) => {
+      hasLoadedCounterOnce = true;
+      counterCache = docSnap.exists() ? (docSnap.data() || {}) : {};
+      if (isAdminViewOpen) {
+        const alreadyHandled = consumePendingClearNoticeIfAny();
+        if (!alreadyHandled) {
+          runDailyResetIfNeeded();
+        }
+      }
+    });
+
     const formView = document.getElementById("formView");
     const ticketView = document.getElementById("ticketView");
     const queueForm = document.getElementById("queueForm");
@@ -372,7 +400,6 @@
 
     // 請在這裡自行修改後台密碼
     const ADMIN_PASSCODE = "880126";
-    const counterDocRef = doc(db, "queues", "_counter");
     let currentAdminItems = [];
 
     phoneInput.addEventListener("input", () => {
@@ -489,8 +516,9 @@
           `;
         }
 
+        const isBlinking = (newHighlightUntilMap.get(item.id) || 0) > Date.now();
         return `
-          <div style="padding: 10px 0; border-bottom: 1px solid #eadfce; display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+          <div data-row-id="${item.id}" class="${isBlinking ? "new-item-blink" : ""}" style="padding: 10px 0; border-bottom: 1px solid #eadfce; display: flex; justify-content: space-between; align-items: center; gap: 8px;">
             <div>
               <div><strong>${numStr} 號</strong>｜${item.partySize || 0} 位｜<span style="color:${statusColor}; font-weight:700;">${statusLabel}</span></div>
               <div style="font-size: 12px; color: #7a6656;">電話：${item.phone || "-"}｜時間：${createdStr}</div>
@@ -609,6 +637,62 @@
       }, 6000);
     }
 
+    // ★★★ 測試時間調整區（正式上線請設為：時 0、分 0、秒 0）★★★0800
+    const RESET_HOUR = 0;    // 測試時改成你想測試的「時」（0~23）
+    const RESET_MINUTE = 0; // 測試時改成你想測試的「分」（0~59）
+    const RESET_SECOND = 0;  // 測試時改成你想測試的「秒」（0~59）
+
+    // 精確計算台灣時間（UTC+8）的目標清除時間點
+    function getResetScheduleInfo() {
+      const nowMs = Date.now();
+      const offsetMs = 8 * 60 * 60 * 1000;
+      const taipeiNow = new Date(nowMs + offsetMs);
+
+      const y = taipeiNow.getUTCFullYear();
+      const m = taipeiNow.getUTCMonth();
+      const d = taipeiNow.getUTCDate();
+
+      const todayDateStr = taipeiNow.toISOString().slice(0, 10);
+      const timeTag = `${String(RESET_HOUR).padStart(2, "0")}:${String(RESET_MINUTE).padStart(2, "0")}:${String(RESET_SECOND).padStart(2, "0")}`;
+
+      const todayTriggerMs =
+        Date.UTC(y, m, d, RESET_HOUR, RESET_MINUTE, RESET_SECOND, 0) - offsetMs;
+      const hasReachedTodayTrigger = nowMs >= todayTriggerMs;
+      const targetMark = `${todayDateStr}_${timeTag}`;
+      const nextTriggerMs = hasReachedTodayTrigger
+        ? todayTriggerMs + 24 * 60 * 60 * 1000
+        : todayTriggerMs;
+
+      return {
+        targetMark,
+        todayTriggerMs,
+        hasReachedTodayTrigger,
+        nextTriggerMs
+      };
+    }
+
+    // 檢查是否有「已經偷跑清除完成，但後台還沒通知過」的待通知紀錄
+    function consumePendingClearNoticeIfAny() {
+      if (!isAdminViewOpen) return false;
+      const { targetMark, hasReachedTodayTrigger } = getResetScheduleInfo();
+      if (!hasReachedTodayTrigger || todayNotifiedMark === targetMark) return true;
+
+      if (counterCache.lastClearedDate === targetMark && counterCache.adminNotified === false) {
+        todayNotifiedMark = targetMark;
+        counterCache.adminNotified = true;
+        showAdminNewAlert(`✅ 已自動清除 ${targetMark.replace("_", " ")} 之前的候位資料，號碼牌已歸零`);
+        setDoc(counterDocRef, { adminNotified: true }, { merge: true }).catch(() => {});
+        return true;
+      }
+
+      if (counterCache.lastClearedDate === targetMark && counterCache.adminNotified === true) {
+        todayNotifiedMark = targetMark;
+        return true;
+      }
+
+      return false;
+    }
+
     function openAdminDashboard() {
       document.body.classList.add("admin-locked");
       document.querySelector(".card").classList.add("admin-mode");
@@ -622,6 +706,14 @@
       adminInitialized = true;
       currentAdminItems = allQueuesCache;
       renderAdminList(allQueuesCache);
+
+      // 僅在 _counter 快照已就緒時立即檢查，避免剛連網就重複發送全表查詢拖慢進場速度
+      if (hasLoadedCounterOnce) {
+        const alreadyHandled = consumePendingClearNoticeIfAny();
+        if (!alreadyHandled) {
+          runDailyResetIfNeeded();
+        }
+      }
     }
 
     adminTrigger.addEventListener("click", () => {
@@ -730,8 +822,13 @@
       formView.style.display = "none";
       ticketView.style.display = "block";
 
+      if (unsubscribeActiveTicket) {
+        unsubscribeActiveTicket();
+        unsubscribeActiveTicket = null;
+      }
+
       let notified = false;
-      onSnapshot(docRef, (docSnap) => {
+      unsubscribeActiveTicket = onSnapshot(docRef, (docSnap) => {
         if (!docSnap.exists()) return;
         const data = docSnap.data();
         document.getElementById("queueNumber").textContent = String(data.queueNumber || 0).padStart(2, "0");
@@ -787,57 +884,32 @@
       location.reload();
     });
 
-    // 取得台灣時間（UTC+8）的今日日期字串 YYYY-MM-DD 與今日零點毫秒時間戳
-    function getTaipeiTodayInfo() {
-      const nowMs = Date.now();
-      const offsetMs = 8 * 60 * 60 * 1000;
-      const taipeiDateObj = new Date(nowMs + offsetMs);
-      const todayKey = taipeiDateObj.toISOString().slice(0, 10); // YYYY-MM-DD
-      const midnightTaipeiMs = Date.UTC(
-        taipeiDateObj.getUTCFullYear(),
-        taipeiDateObj.getUTCMonth(),
-        taipeiDateObj.getUTCDate(),
-        0, 0, 0, 0
-      ) - offsetMs;
-      return { todayKey, midnightTaipeiMs };
-    }
-
-    function getMsUntilNextTaipeiMidnight() {
-      const nowMs = Date.now();
-      const utcPlus8Ms = nowMs + 8 * 60 * 60 * 1000;
-      const dayMs = 24 * 60 * 60 * 1000;
-      return dayMs - (utcPlus8Ms % dayMs) + 500; // 過零點後 0.5 秒精準執行
-    }
-
     let isMidnightClearing = false;
     async function runDailyResetIfNeeded() {
+      const { targetMark, todayTriggerMs, hasReachedTodayTrigger } = getResetScheduleInfo();
+      if (!hasReachedTodayTrigger || todayNotifiedMark === targetMark) return;
+
+      // 若快取顯示資料庫已經清除過此時間點，直接交給通知檢查處理，不再重複掃描
+      if (counterCache.lastClearedDate === targetMark) {
+        consumePendingClearNoticeIfAny();
+        return;
+      }
+
       if (isMidnightClearing) return;
       isMidnightClearing = true;
       try {
-        const { todayKey, midnightTaipeiMs } = getTaipeiTodayInfo();
-
-        // 透過 Transaction 原子鎖確認：今天是否已經執行過跨日歸零（一天只執行一次，白天絕不重複觸發）
-        const needReset = await runTransaction(db, async (transaction) => {
-          const counterSnap = await transaction.get(counterDocRef);
-          const data = counterSnap.exists() ? counterSnap.data() : {};
-          if (data.lastClearedDate === todayKey) {
-            return false;
-          }
-          transaction.set(
-            counterDocRef,
-            { lastNumber: 0, dateKey: todayKey, lastClearedDate: todayKey },
-            { merge: true }
-          );
-          return true;
-        });
-
-        if (!needReset) return;
-
-        // 僅刪除「今天 00:00:00 之前」產生的昨日資料，絕不誤刪今日剛抽的號碼
         const snap = await getDocs(queueCol);
+        let dbLastClearedMark = "";
+        let dbAdminNotified = false;
         const deletions = [];
+
         snap.forEach((d) => {
-          if (d.id === "_counter") return;
+          if (d.id === "_counter") {
+            const cData = d.data();
+            dbLastClearedMark = cData.lastClearedDate || "";
+            dbAdminNotified = Boolean(cData.adminNotified);
+            return;
+          }
           const item = d.data();
           const itemTimeMs =
             typeof item.clickedAt === "number"
@@ -845,37 +917,67 @@
               : item.createdAt && typeof item.createdAt.toMillis === "function"
               ? item.createdAt.toMillis()
               : 0;
-          if (itemTimeMs < midnightTaipeiMs) {
+          if (itemTimeMs < todayTriggerMs) {
             deletions.push(deleteDoc(d.ref));
           }
         });
 
+        // 若資料庫剛被其他裝置偷跑清除過，依目前是否在後台決定立刻通知或保留待通知
+        if (dbLastClearedMark === targetMark && deletions.length === 0) {
+          counterCache.lastClearedDate = targetMark;
+          counterCache.adminNotified = dbAdminNotified;
+          consumePendingClearNoticeIfAny();
+          return;
+        }
+
+        // 1. 刪除所有早於標記時間的舊資料
         if (deletions.length > 0) {
           await Promise.all(deletions);
         }
+
+        // 2. 計數器歸零，並記錄「目前後台是否已當場看到通知」
+        const notifiedRightNow = Boolean(isAdminViewOpen);
+        await runTransaction(db, async (transaction) => {
+          const counterSnap = await transaction.get(counterDocRef);
+          const currentData = counterSnap.exists() ? counterSnap.data() : {};
+          const nextLastNumber =
+            currentData.dateKey === targetMark ? (currentData.lastNumber || 0) : 0;
+          transaction.set(
+            counterDocRef,
+            {
+              lastNumber: nextLastNumber,
+              dateKey: targetMark,
+              lastClearedDate: targetMark,
+              adminNotified: notifiedRightNow
+            },
+            { merge: true }
+          );
+        });
+
+        counterCache.lastClearedDate = targetMark;
+        counterCache.adminNotified = notifiedRightNow;
+
+        if (notifiedRightNow) {
+          todayNotifiedMark = targetMark;
+          showAdminNewAlert(`✅ 已自動清除 ${targetMark.replace("_", " ")} 之前的候位資料，號碼牌已歸零`);
+        }
       } catch (err) {
-        console.error("跨日自動清除歸零失敗：", err);
+        console.error("定時自動清除歸零失敗：", err);
       } finally {
         isMidnightClearing = false;
       }
     }
 
     function scheduleExactMidnightReset() {
-      const waitMs = getMsUntilNextTaipeiMidnight();
+      const { nextTriggerMs } = getResetScheduleInfo();
+      const waitMs = Math.max(200, nextTriggerMs - Date.now() + 200);
       setTimeout(async () => {
         await runDailyResetIfNeeded();
         scheduleExactMidnightReset();
       }, waitMs);
     }
 
-    // 1. 網頁開啟或從休眠喚醒切回前景時，檢查是否已跨過 00:00（若已清過則完全不動作）
-    runDailyResetIfNeeded();
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") {
-        runDailyResetIfNeeded();
-      }
-    });
-    // 2. 若平板整晚開著，預約台灣時間 00:00:00 整點瞬間自動清除並歸零
+    // 預約下一次精準時間點自動清除
     scheduleExactMidnightReset();
 
     // 領取紙本號碼牌提醒對話框控制
@@ -910,26 +1012,19 @@
       submitBtn.textContent = "正在處理中...";
 
       try {
-        // 抽號前確認是否已跨日（若半夜平板關機，隔天第一位客人抽號前會自動清掉昨日舊單並歸零）
-        await runDailyResetIfNeeded();
-
-        // 即時查詢 Firestore 中所有該電話的未入座/未過號紀錄
-        const activeSnap = await getDocs(
-          query(queueCol, where("phone", "==", phone))
+        // 1. 直接用記憶體中的即時快取檢查重複電話（0 毫秒，省去一次網路來回）
+        const existingItem = allQueuesCache.find(
+          (item) =>
+            item.phone === phone &&
+            (item.status === "waiting" || item.status === "called")
         );
-        const existingDoc = activeSnap.docs.find((d) => {
-          if (d.id === "_counter") return false;
-          const data = d.data();
-          return !data.isDuplicate && (data.status === "waiting" || data.status === "called");
-        });
 
-        if (existingDoc) {
-          const existingData = existingDoc.data();
-          const oldSize = Number(existingData.partySize || 0);
-          const numStr = String(existingData.queueNumber || 0).padStart(2, "0");
+        if (existingItem) {
+          const oldSize = Number(existingItem.partySize || 0);
+          const numStr = String(existingItem.queueNumber || 0).padStart(2, "0");
 
           if (oldSize === partySize) {
-            attachTicketListeners(existingDoc.ref, existingData);
+            attachTicketListeners(existingItem.ref, existingItem);
             return;
           }
 
@@ -937,29 +1032,38 @@
             `此電話已有號碼 ${numStr} 號（原 ${oldSize} 位），是否要直接將用餐人數修改為 ${partySize} 位？（號碼維持 ${numStr} 號，不重新列印）`
           );
           if (wantUpdate) {
-            await updateDoc(existingDoc.ref, { partySize });
-            attachTicketListeners(existingDoc.ref, { ...existingData, partySize });
+            await updateDoc(existingItem.ref, { partySize });
+            attachTicketListeners(existingItem.ref, { ...existingItem, partySize });
           } else {
-            attachTicketListeners(existingDoc.ref, existingData);
+            attachTicketListeners(existingItem.ref, existingItem);
           }
           return;
         }
 
-        // 確認完全沒有進行中的號碼，透過 Transaction 依「今日日期」重新從 01 號計數
+        // 2. 若已過重置時間，於背景偷跑清除舊單（不 await 阻塞客人抽號，下方 Transaction 已會自動從 01 號起算）
+        runDailyResetIfNeeded();
+
+        // 確認完全沒有進行中的號碼，透過 Transaction 依「精準標記時間」重新從 01 號計數
         const clickedAtMs = Date.now();
         const newDocRef = doc(queueCol);
-        const { todayKey } = getTaipeiTodayInfo();
+        const { targetMark, hasReachedTodayTrigger } = getResetScheduleInfo();
+        const activeCounterKey = hasReachedTodayTrigger ? targetMark : "BEFORE_TODAY_RESET";
 
         const queueNumber = await runTransaction(db, async (transaction) => {
           const counterSnap = await transaction.get(counterDocRef);
           const counterData = counterSnap.exists() ? counterSnap.data() : {};
-          // 只要 dateKey 不是今天，強制從 0 開始累加（下一號即為 01 號）
-          const currentNum = counterData.dateKey === todayKey ? (counterData.lastNumber || 0) : 0;
+          const maxExistingNum = allQueuesCache.reduce(
+            (max, item) => Math.max(max, Number(item.queueNumber) || 0),
+            0
+          );
+          const baseNum = counterData.dateKey === activeCounterKey ? (counterData.lastNumber || 0) : 0;
+          // 只要場上還有未清除的資料，絕不重複從 01 號重算，直接接續現有最大號碼累加
+          const currentNum = Math.max(baseNum, maxExistingNum);
           const nextNum = currentNum + 1;
 
           transaction.set(
             counterDocRef,
-            { lastNumber: nextNum, dateKey: todayKey, lastClearedDate: todayKey },
+            { lastNumber: nextNum, dateKey: activeCounterKey },
             { merge: true }
           );
           transaction.set(newDocRef, {
