@@ -218,6 +218,16 @@
       </div>
     </div>
 
+    <div id="paperTicketModal" class="modal-backdrop">
+      <div class="modal-box">
+        <div class="modal-title">抽號成功</div>
+        <div id="paperTicketModalDesc" class="modal-desc" style="font-size: 16px; font-weight: 700; color: #4a3525; background: #f5eee4; border: 1px solid #e0d2be; border-radius: 12px; padding: 14px; margin: 12px 0 18px; line-height: 1.6;">
+          請到菜單旁邊領取紙本號碼牌
+        </div>
+        <button id="paperTicketModalOkBtn" type="button" style="padding: 12px; font-size: 15px;">我知道了</button>
+      </div>
+    </div>
+
     <div id="adminTriggerWrap" style="display: none; text-align: right; margin-top: 14px;">
       <span id="adminTrigger" title="後台" style="display: inline-flex; align-items: center; color: #b5a392; cursor: pointer; user-select: none;">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -777,8 +787,115 @@
       location.reload();
     });
 
+    // 取得台灣時間（UTC+8）的今日日期字串 YYYY-MM-DD 與今日零點毫秒時間戳
+    function getTaipeiTodayInfo() {
+      const nowMs = Date.now();
+      const offsetMs = 8 * 60 * 60 * 1000;
+      const taipeiDateObj = new Date(nowMs + offsetMs);
+      const todayKey = taipeiDateObj.toISOString().slice(0, 10); // YYYY-MM-DD
+      const midnightTaipeiMs = Date.UTC(
+        taipeiDateObj.getUTCFullYear(),
+        taipeiDateObj.getUTCMonth(),
+        taipeiDateObj.getUTCDate(),
+        0, 0, 0, 0
+      ) - offsetMs;
+      return { todayKey, midnightTaipeiMs };
+    }
+
+    function getMsUntilNextTaipeiMidnight() {
+      const nowMs = Date.now();
+      const utcPlus8Ms = nowMs + 8 * 60 * 60 * 1000;
+      const dayMs = 24 * 60 * 60 * 1000;
+      return dayMs - (utcPlus8Ms % dayMs) + 500; // 過零點後 0.5 秒精準執行
+    }
+
+    let isMidnightClearing = false;
+    async function runDailyResetIfNeeded() {
+      if (isMidnightClearing) return;
+      isMidnightClearing = true;
+      try {
+        const { todayKey, midnightTaipeiMs } = getTaipeiTodayInfo();
+
+        // 透過 Transaction 原子鎖確認：今天是否已經執行過跨日歸零（一天只執行一次，白天絕不重複觸發）
+        const needReset = await runTransaction(db, async (transaction) => {
+          const counterSnap = await transaction.get(counterDocRef);
+          const data = counterSnap.exists() ? counterSnap.data() : {};
+          if (data.lastClearedDate === todayKey) {
+            return false;
+          }
+          transaction.set(
+            counterDocRef,
+            { lastNumber: 0, dateKey: todayKey, lastClearedDate: todayKey },
+            { merge: true }
+          );
+          return true;
+        });
+
+        if (!needReset) return;
+
+        // 僅刪除「今天 00:00:00 之前」產生的昨日資料，絕不誤刪今日剛抽的號碼
+        const snap = await getDocs(queueCol);
+        const deletions = [];
+        snap.forEach((d) => {
+          if (d.id === "_counter") return;
+          const item = d.data();
+          const itemTimeMs =
+            typeof item.clickedAt === "number"
+              ? item.clickedAt
+              : item.createdAt && typeof item.createdAt.toMillis === "function"
+              ? item.createdAt.toMillis()
+              : 0;
+          if (itemTimeMs < midnightTaipeiMs) {
+            deletions.push(deleteDoc(d.ref));
+          }
+        });
+
+        if (deletions.length > 0) {
+          await Promise.all(deletions);
+        }
+      } catch (err) {
+        console.error("跨日自動清除歸零失敗：", err);
+      } finally {
+        isMidnightClearing = false;
+      }
+    }
+
+    function scheduleExactMidnightReset() {
+      const waitMs = getMsUntilNextTaipeiMidnight();
+      setTimeout(async () => {
+        await runDailyResetIfNeeded();
+        scheduleExactMidnightReset();
+      }, waitMs);
+    }
+
+    // 1. 網頁開啟或從休眠喚醒切回前景時，檢查是否已跨過 00:00（若已清過則完全不動作）
+    runDailyResetIfNeeded();
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        runDailyResetIfNeeded();
+      }
+    });
+    // 2. 若平板整晚開著，預約台灣時間 00:00:00 整點瞬間自動清除並歸零
+    scheduleExactMidnightReset();
+
+    // 領取紙本號碼牌提醒對話框控制
+    const paperTicketModal = document.getElementById("paperTicketModal");
+    const paperTicketModalDesc = document.getElementById("paperTicketModalDesc");
+    document.getElementById("paperTicketModalOkBtn").addEventListener("click", () => {
+      paperTicketModal.style.display = "none";
+    });
+
+    function showPaperTicketNotice(num) {
+      const numStr = String(num || 0).padStart(2, "0");
+      paperTicketModalDesc.innerHTML = `您的號碼是 <span style="color:#6f4e37; font-size:20px;">${numStr} 號</span><br>請到菜單旁邊領取紙本號碼牌`;
+      paperTicketModal.style.display = "flex";
+    }
+
+    let isSubmittingQueue = false;
     queueForm.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (isSubmittingQueue) return;
+
       const phone = document.getElementById("phone").value.trim();
       const partySize = parseInt(document.getElementById("partySize").value, 10);
       if (!phone || !partySize) return;
@@ -788,61 +905,71 @@
         return;
       }
 
+      isSubmittingQueue = true;
       submitBtn.disabled = true;
-      submitBtn.textContent = "正在為您取號...";
+      submitBtn.textContent = "正在處理中...";
 
       try {
-        // 優先從已預載的快取比對（秒判斷），若尚未載入才補查 Firestore
-        let existingData = allQueuesCache.find(
-          (item) =>
-            item.id !== "_counter" &&
-            !item.isDuplicate &&
-            String(item.phone || "").trim() === phone &&
-            (item.status === "waiting" || item.status === "called")
+        // 抽號前確認是否已跨日（若半夜平板關機，隔天第一位客人抽號前會自動清掉昨日舊單並歸零）
+        await runDailyResetIfNeeded();
+
+        // 即時查詢 Firestore 中所有該電話的未入座/未過號紀錄
+        const activeSnap = await getDocs(
+          query(queueCol, where("phone", "==", phone))
         );
+        const existingDoc = activeSnap.docs.find((d) => {
+          if (d.id === "_counter") return false;
+          const data = d.data();
+          return !data.isDuplicate && (data.status === "waiting" || data.status === "called");
+        });
 
-        if (!existingData) {
-          const activeSnap = await getDocs(
-            query(queueCol, where("phone", "==", phone), where("status", "in", ["waiting", "called"]))
-          );
-          const existingDoc = activeSnap.docs.find((d) => d.id !== "_counter" && !d.data().isDuplicate);
-          if (existingDoc) {
-            existingData = { id: existingDoc.id, ref: existingDoc.ref, ...existingDoc.data() };
-          }
-        }
-
-        if (existingData) {
+        if (existingDoc) {
+          const existingData = existingDoc.data();
           const oldSize = Number(existingData.partySize || 0);
+          const numStr = String(existingData.queueNumber || 0).padStart(2, "0");
+
           if (oldSize === partySize) {
-            attachTicketListeners(existingData.ref, existingData);
+            attachTicketListeners(existingDoc.ref, existingData);
             return;
           }
 
-          attachTicketListeners(existingData.ref, existingData);
           const wantUpdate = confirm(
-            `此電話已有號碼 ${String(existingData.queueNumber || 0).padStart(2, "0")} 號（原 ${oldSize} 位），是否要將用餐人數修改為 ${partySize} 位？`
+            `此電話已有號碼 ${numStr} 號（原 ${oldSize} 位），是否要直接將用餐人數修改為 ${partySize} 位？（號碼維持 ${numStr} 號，不重新列印）`
           );
           if (wantUpdate) {
-            await updateDoc(existingData.ref, { partySize });
+            await updateDoc(existingDoc.ref, { partySize });
+            attachTicketListeners(existingDoc.ref, { ...existingData, partySize });
+          } else {
+            attachTicketListeners(existingDoc.ref, existingData);
           }
           return;
         }
 
+        // 確認完全沒有進行中的號碼，透過 Transaction 依「今日日期」重新從 01 號計數
         const clickedAtMs = Date.now();
         const newDocRef = doc(queueCol);
+        const { todayKey } = getTaipeiTodayInfo();
 
         const queueNumber = await runTransaction(db, async (transaction) => {
           const counterSnap = await transaction.get(counterDocRef);
-          const currentNum = counterSnap.exists() ? (counterSnap.data().lastNumber || 0) : 0;
+          const counterData = counterSnap.exists() ? counterSnap.data() : {};
+          // 只要 dateKey 不是今天，強制從 0 開始累加（下一號即為 01 號）
+          const currentNum = counterData.dateKey === todayKey ? (counterData.lastNumber || 0) : 0;
           const nextNum = currentNum + 1;
 
-          transaction.set(counterDocRef, { lastNumber: nextNum }, { merge: true });
+          transaction.set(
+            counterDocRef,
+            { lastNumber: nextNum, dateKey: todayKey, lastClearedDate: todayKey },
+            { merge: true }
+          );
           transaction.set(newDocRef, {
             queueNumber: nextNum,
             phone,
             partySize,
             status: "waiting",
             printed: false,
+            printedAt: null,
+            printError: null,
             createdAt: serverTimestamp(),
             clickedAt: clickedAtMs
           });
@@ -856,8 +983,11 @@
           status: "waiting",
           createdAt: clickedAtMs
         });
+        showPaperTicketNotice(queueNumber);
       } catch (err) {
         alert("送出失敗，請稍後再試：" + err.message);
+      } finally {
+        isSubmittingQueue = false;
         submitBtn.disabled = false;
         submitBtn.textContent = "立即抽號";
       }
