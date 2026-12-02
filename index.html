@@ -28,6 +28,44 @@
       overflow: hidden;
       overscroll-behavior: none;
     }
+    .top-glow-notice {
+      width: 100%;
+      max-width: 440px;
+      margin: auto auto 14px;
+      padding: 13px 16px;
+      border-radius: 14px;
+      background: linear-gradient(135deg, #fff8eb 0%, #ffefc7 100%);
+      border: 2px solid #d97706;
+      color: #78350f;
+      font-size: clamp(15px, 3.8vw, 17px);
+      font-weight: 800;
+      letter-spacing: 0.5px;
+      text-align: center;
+      box-shadow: 0 0 16px rgba(245, 158, 11, 0.55), 0 4px 12px rgba(120, 53, 15, 0.12);
+      animation: noticeGlow 1.6s ease-in-out infinite;
+    }
+    @media (min-width: 600px) {
+      .top-glow-notice { max-width: 500px; }
+    }
+    @media (min-width: 900px) {
+      .top-glow-notice { max-width: 540px; }
+    }
+    body.admin-locked .top-glow-notice {
+      display: none !important;
+    }
+    .top-glow-notice + .card:not(.admin-mode) {
+      margin-top: 0;
+    }
+    @keyframes noticeGlow {
+      0%, 100% {
+        box-shadow: 0 0 12px rgba(245, 158, 11, 0.45), 0 4px 12px rgba(120, 53, 15, 0.12);
+        transform: scale(1);
+      }
+      50% {
+        box-shadow: 0 0 26px rgba(245, 158, 11, 0.9), 0 0 40px rgba(217, 119, 6, 0.4);
+        transform: scale(1.015);
+      }
+    }
     .card {
       width: 100%;
       max-width: 440px;
@@ -147,6 +185,7 @@
   </style>
 </head>
 <body>
+  <div id="topGlowNotice" class="top-glow-notice">✨ 抽號完請至菜單旁領取紙本號碼牌 ✨</div>
   <div class="card">
     <div id="formView">
       <h1>現場候位抽號</h1>
