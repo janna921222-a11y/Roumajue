@@ -159,6 +159,34 @@
     .status-called { background: #6f4e37; color: #fffdf9; animation: pulse 1s infinite; }
     .alert-banner { display: none; margin-top: 16px; padding: 16px; border-radius: 12px; background: #6f4e37; color: #fffdf9; font-weight: 700; font-size: 18px; }
     .wait-count-box { background: #efe6d8; color: #5c402d; border: 1px solid #e0d2be; border-radius: 10px; padding: 10px 14px; font-size: 14px; font-weight: 600; margin-bottom: 16px; text-align: center; }
+    .sold-out-banner {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      background: linear-gradient(135deg, #fdf3e7 0%, #fae6cf 100%);
+      color: #8c3b19;
+      border: 1px solid #e6b88a;
+      border-left: 4px solid #c2592b;
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.4px;
+      margin-bottom: 16px;
+      box-shadow: 0 3px 10px rgba(140, 59, 25, 0.08);
+    }
+    .sold-out-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #c2592b;
+      flex-shrink: 0;
+      box-shadow: 0 0 0 3px rgba(194, 89, 43, 0.2);
+    }
+    body.admin-locked .sold-out-banner {
+      display: none !important;
+    }
     .refresh-tip { margin-top: 12px; font-size: 13px; color: #7a6656; line-height: 1.5; }
     .secondary-btn { margin-top: 10px; padding: 10px; font-size: 14px; background: #ece3d5; color: #4a3525; }
     .secondary-btn:hover { background: #e1d5c3; }
@@ -187,6 +215,7 @@
 <body>
   <div id="topGlowNotice" class="top-glow-notice">✨ 抽號完請至菜單旁領取紙本號碼牌 ✨</div>
   <div class="card">
+    <div id="sharedSoldOutBanner" class="sold-out-banner"><span class="sold-out-dot"></span><span>今日部分商品已售罄，敬請見諒</span></div>
     <div id="formView">
       <h1>現場候位抽號</h1>
       <p class="sub">請輸入電話號碼與用餐人數，取得候位號碼。</p>
@@ -238,11 +267,12 @@
 
     <div id="adminView" class="admin-panel">
       <div class="admin-top-fixed">
-        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap;">
           <h2 style="margin: 0; font-size: clamp(17px, 2.4vw, 21px);">候位資料</h2>
           <div style="display: flex; gap: 6px; flex-shrink: 0;">
-            <button id="testSoundBtn" type="button" style="width: auto; padding: 7px 12px; font-size: 13px; background: #6f4e37;">🔔 測試音效</button>
-            <button id="clearAllBtn" type="button" style="width: auto; padding: 7px 14px; font-size: 13px; background: #a64b3b;">清除資料</button>
+            <button id="toggleSoldOutBtn" type="button" style="width: auto; padding: 7px 11px; font-size: 13px; background: #8c7b6e;">售罄提示：關</button>
+            <button id="testSoundBtn" type="button" style="width: auto; padding: 7px 11px; font-size: 13px; background: #6f4e37;">🔔 測試音效</button>
+            <button id="clearAllBtn" type="button" style="width: auto; padding: 7px 12px; font-size: 13px; background: #a64b3b;">清除資料</button>
           </div>
         </div>
         <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 12px; text-align: center;">
@@ -413,11 +443,24 @@
       }
     });
 
+    function updateSoldOutUI() {
+      const isSoldOut = Boolean(counterCache.partialSoldOut);
+      const sharedBanner = document.getElementById("sharedSoldOutBanner");
+      const toggleBtn = document.getElementById("toggleSoldOutBtn");
+
+      if (sharedBanner) sharedBanner.style.display = isSoldOut ? "flex" : "none";
+      if (toggleBtn) {
+        toggleBtn.textContent = isSoldOut ? "售罄提示：開" : "售罄提示：關";
+        toggleBtn.style.background = isSoldOut ? "#d97706" : "#8c7b6e";
+      }
+    }
+
     let hasLoadedCounterOnce = false;
-    // 獨立監聽 _counter 文件，即時同步清除與通知狀態（避免被 orderBy("queueNumber") 過濾掉）
+    // 獨立監聽 _counter 文件，即時同步清除、售罄提示與通知狀態
     onSnapshot(counterDocRef, (docSnap) => {
       hasLoadedCounterOnce = true;
       counterCache = docSnap.exists() ? (docSnap.data() || {}) : {};
+      updateSoldOutUI();
       if (isAdminViewOpen) {
         const alreadyHandled = consumePendingClearNoticeIfAny();
         if (!alreadyHandled) {
@@ -649,7 +692,9 @@
           }
         });
         await Promise.all(deletions);
-        await setDoc(counterDocRef, { lastNumber: 0 }, { merge: true });
+        counterCache.partialSoldOut = false;
+        updateSoldOutUI();
+        await setDoc(counterDocRef, { lastNumber: 0, partialSoldOut: false }, { merge: true });
         alert("已清除所有候位資料，號碼已歸零。");
       } catch (err) {
         alert("清除失敗：" + err.message);
@@ -853,6 +898,19 @@
       playBeep();
     });
 
+    document.getElementById("toggleSoldOutBtn").addEventListener("click", async () => {
+      const nextState = !Boolean(counterCache.partialSoldOut);
+      counterCache.partialSoldOut = nextState;
+      updateSoldOutUI();
+      try {
+        await setDoc(counterDocRef, { partialSoldOut: nextState }, { merge: true });
+      } catch (err) {
+        counterCache.partialSoldOut = !nextState;
+        updateSoldOutUI();
+        alert("更新售罄狀態失敗：" + err.message);
+      }
+    });
+
     function attachTicketListeners(docRef, initialData) {
       document.getElementById("queueNumber").textContent = String(initialData.queueNumber || 0).padStart(2, "0");
       document.getElementById("displayPhone").textContent = initialData.phone;
@@ -987,7 +1045,8 @@
               lastNumber: nextLastNumber,
               dateKey: targetMark,
               lastClearedDate: targetMark,
-              adminNotified: notifiedRightNow
+              adminNotified: notifiedRightNow,
+              partialSoldOut: false
             },
             { merge: true }
           );
