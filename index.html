@@ -9,10 +9,7 @@
   <title>線上候位抽號</title>
   <link rel="icon" type="image/png" href="./logo.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./logo.png" />
-  <link rel="preconnect" href="https://www.gstatic.com" crossorigin />
-  <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin />
-  <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js" />
-  <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js" />
+  <script src="/socket.io/socket.io.js"></script>
   <style>
     * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif; -webkit-tap-highlight-color: transparent; }
     html, body { margin: 0; padding: 0; min-height: 100dvh; background: #f6f1e9; color: #3e2c23; }
@@ -318,41 +315,17 @@
   </div>
 
   <script type="module">
-    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
-    import {
-      initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
-      collection, doc, onSnapshot, updateDoc, deleteDoc, setDoc,
-      serverTimestamp, query, orderBy, getDocs, runTransaction
-    } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
-
-    const firebaseConfig = {
-      apiKey: "AIzaSyBYwohUmNbBSyryg-_UD6RP7hr09E2nZnE",
-      authDomain: "pawnz-222bd.firebaseapp.com",
-      projectId: "pawnz-222bd",
-      storageBucket: "pawnz-222bd.firebasestorage.app",
-      messagingSenderId: "1011814162615",
-      appId: "1:1011814162615:web:c39f2909b3e240dbbc6d32"
-    };
-
-    const app = initializeApp(firebaseConfig);
-    const db = initializeFirestore(app, {
-      localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager()
-      })
-    });
-    const queueCol = collection(db, "queues");
-    const counterDocRef = doc(db, "queues", "_counter");
+    const socket = io();
+    let activeTicketId = null;
+    let activeTicketNotified = false;
 
     let allQueuesCache = [];
     let counterCache = {};
     let todayNotifiedMark = "";
 
-    let activeTicketDocRef = null;
     let activeTicketNumber = null;
-    let unsubscribeActiveTicket = null;
     let adminInitialized = false;
     let isAdminViewOpen = false;
-    const knownAdminDocIds = new Set();
     const newHighlightUntilMap = new Map();
 
     function updateAheadDisplays() {
@@ -394,52 +367,43 @@
       }
     }
 
-    // 單一主監聽：同時供應「目前候位數」、「重複電話快取」與「後台清單」，開啟後台免重新連線
-    const qAllLive = query(queueCol, orderBy("queueNumber", "asc"));
-    onSnapshot(qAllLive, (snap) => {
-      const rows = [];
-      let hasNewQueueItem = false;
-
-      snap.docChanges().forEach((change) => {
-        const d = change.doc;
-        const data = d.data();
-        if (change.type === "added" && !data.isDuplicate && data.status !== "duplicate") {
-          if (isAdminViewOpen && adminInitialized && !knownAdminDocIds.has(d.id)) {
-            const numStr = String(data.queueNumber || 0).padStart(2, "0");
-            showAdminNewAlert(`🔔 新候位：${numStr} 號（${data.partySize || 0} 位，${data.phone || ""}）`);
-            hasNewQueueItem = true;
-            newHighlightUntilMap.set(d.id, Date.now() + 10000);
-            setTimeout(() => {
-              newHighlightUntilMap.delete(d.id);
-              const rowEl = adminQueueList.querySelector(`[data-row-id="${d.id}"]`);
-              if (rowEl) rowEl.classList.remove("new-item-blink");
-            }, 10000);
-          }
-          knownAdminDocIds.add(d.id);
-        }
-      });
-
-      snap.forEach((d) => {
-        const data = d.data();
-        if (data.isDuplicate || data.status === "duplicate") return;
-        rows.push({ id: d.id, ref: d.ref, ...data });
-      });
-
+    // 接收 Mac 伺服器即時推播的最新資料
+    socket.on("sync_state", (serverState) => {
+      const rows = (serverState.queues || []).sort((a, b) => Number(a.queueNumber) - Number(b.queueNumber));
       allQueuesCache = rows;
       currentAdminItems = rows;
+      counterCache = serverState.counter || {};
+      hasLoadedCounterOnce = true;
 
       updateAheadDisplays();
+      updateSoldOutUI();
+
       if (isAdminViewOpen) {
         adminInitialized = true;
         renderAdminList(rows);
-        if (hasNewQueueItem) {
-          requestAnimationFrame(() => {
-            adminQueueList.scrollTo({
-              top: adminQueueList.scrollHeight,
-              behavior: "smooth"
-            });
-          });
-        }
+        consumePendingClearNoticeIfAny();
+      }
+
+      if (activeTicketId) {
+        const myTicket = allQueuesCache.find((item) => item.id === activeTicketId);
+        if (myTicket) renderTicketStatus(myTicket);
+      }
+    });
+
+    // 有新客人抽號時，通知後台並閃爍提醒
+    socket.on("new_queue_item", (data) => {
+      if (isAdminViewOpen && adminInitialized) {
+        const numStr = String(data.queueNumber || 0).padStart(2, "0");
+        showAdminNewAlert(`🔔 新候位：${numStr} 號（${data.partySize || 0} 位，${data.phone || ""}）`);
+        newHighlightUntilMap.set(data.id, Date.now() + 10000);
+        setTimeout(() => {
+          newHighlightUntilMap.delete(data.id);
+          const rowEl = adminQueueList.querySelector(`[data-row-id="${data.id}"]`);
+          if (rowEl) rowEl.classList.remove("new-item-blink");
+        }, 10000);
+        requestAnimationFrame(() => {
+          adminQueueList.scrollTo({ top: adminQueueList.scrollHeight, behavior: "smooth" });
+        });
       }
     });
 
@@ -456,18 +420,6 @@
     }
 
     let hasLoadedCounterOnce = false;
-    // 獨立監聽 _counter 文件，即時同步清除、售罄提示與通知狀態
-    onSnapshot(counterDocRef, (docSnap) => {
-      hasLoadedCounterOnce = true;
-      counterCache = docSnap.exists() ? (docSnap.data() || {}) : {};
-      updateSoldOutUI();
-      if (isAdminViewOpen) {
-        const alreadyHandled = consumePendingClearNoticeIfAny();
-        if (!alreadyHandled) {
-          runDailyResetIfNeeded();
-        }
-      }
-    });
 
     const formView = document.getElementById("formView");
     const ticketView = document.getElementById("ticketView");
@@ -534,9 +486,7 @@
         updateAheadDisplays();
       }
 
-      updateDoc(doc(db, "queues", targetId), { status: "seated" }).catch((err) => {
-        alert("更新失敗，請稍後再試：" + err.message);
-      });
+      socket.emit("update_queue", { id: targetId, patch: { status: "seated" } });
     });
 
     modalNotifiedBtn.addEventListener("click", () => {
@@ -551,12 +501,7 @@
         renderAdminList(currentAdminItems);
       }
 
-      updateDoc(doc(db, "queues", targetId), {
-        status: "called",
-        phoneCalled: false
-      }).catch((err) => {
-        alert("更新失敗，請稍後再試：" + err.message);
-      });
+      socket.emit("update_queue", { id: targetId, patch: { status: "called", phoneCalled: false } });
     });
 
     function renderAdminList(items) {
@@ -653,7 +598,7 @@
         if (phoneToCall && navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(phoneToCall).catch(() => {});
         }
-        await updateDoc(doc(db, "queues", targetId), { phoneCalled: true });
+        socket.emit("update_queue", { id: targetId, patch: { phoneCalled: true } });
       } else if (action === "seated") {
         const localTarget = currentAdminItems.find((r) => r.id === targetId);
         if (localTarget) {
@@ -661,9 +606,7 @@
           renderAdminList(currentAdminItems);
           updateAheadDisplays();
         }
-        updateDoc(doc(db, "queues", targetId), { status: "seated" }).catch((err) => {
-          alert("更新失敗，請稍後再試：" + err.message);
-        });
+        socket.emit("update_queue", { id: targetId, patch: { status: "seated" } });
       } else if (action === "skipped") {
         const localTarget = currentAdminItems.find((r) => r.id === targetId);
         if (localTarget) {
@@ -671,9 +614,7 @@
           renderAdminList(currentAdminItems);
           updateAheadDisplays();
         }
-        updateDoc(doc(db, "queues", targetId), { status: "skipped" }).catch((err) => {
-          alert("更新失敗，請稍後再試：" + err.message);
-        });
+        socket.emit("update_queue", { id: targetId, patch: { status: "skipped" } });
       }
     });
 
@@ -683,25 +624,11 @@
 
       clearAllBtn.disabled = true;
       clearAllBtn.textContent = "清除中...";
-      try {
-        const snap = await getDocs(queueCol);
-        const deletions = [];
-        snap.forEach((d) => {
-          if (d.id !== "_counter") {
-            deletions.push(deleteDoc(d.ref));
-          }
-        });
-        await Promise.all(deletions);
-        counterCache.partialSoldOut = false;
-        updateSoldOutUI();
-        await setDoc(counterDocRef, { lastNumber: 0, partialSoldOut: false }, { merge: true });
-        alert("已清除所有候位資料，號碼已歸零。");
-      } catch (err) {
-        alert("清除失敗：" + err.message);
-      } finally {
+      socket.emit("clear_all", () => {
         clearAllBtn.disabled = false;
         clearAllBtn.textContent = "清除資料";
-      }
+        alert("已清除所有候位資料，號碼已歸零。");
+      });
     });
 
     const adminLoginView = document.getElementById("adminLoginView");
@@ -765,7 +692,7 @@
         todayNotifiedMark = targetMark;
         counterCache.adminNotified = true;
         showAdminNewAlert(`✅ 已自動清除 ${targetMark.replace("_", " ")} 之前的候位資料，號碼牌已歸零`);
-        setDoc(counterDocRef, { adminNotified: true }, { merge: true }).catch(() => {});
+        socket.emit("update_counter", { adminNotified: true });
         return true;
       }
 
@@ -791,12 +718,8 @@
       currentAdminItems = allQueuesCache;
       renderAdminList(allQueuesCache);
 
-      // 僅在 _counter 快照已就緒時立即檢查，避免剛連網就重複發送全表查詢拖慢進場速度
       if (hasLoadedCounterOnce) {
-        const alreadyHandled = consumePendingClearNoticeIfAny();
-        if (!alreadyHandled) {
-          runDailyResetIfNeeded();
-        }
+        consumePendingClearNoticeIfAny();
       }
     }
 
@@ -814,7 +737,7 @@
       document.querySelector(".card").classList.remove("admin-mode");
       adminLoginView.style.display = "none";
       adminTriggerWrap.style.display = "block";
-      if (activeTicketDocRef) {
+      if (activeTicketId) {
         ticketView.style.display = "block";
       } else {
         formView.style.display = "block";
@@ -898,81 +821,65 @@
       playBeep();
     });
 
-    document.getElementById("toggleSoldOutBtn").addEventListener("click", async () => {
+    document.getElementById("toggleSoldOutBtn").addEventListener("click", () => {
       const nextState = !Boolean(counterCache.partialSoldOut);
       counterCache.partialSoldOut = nextState;
       updateSoldOutUI();
-      try {
-        await setDoc(counterDocRef, { partialSoldOut: nextState }, { merge: true });
-      } catch (err) {
-        counterCache.partialSoldOut = !nextState;
-        updateSoldOutUI();
-        alert("更新售罄狀態失敗：" + err.message);
-      }
+      socket.emit("update_counter", { partialSoldOut: nextState });
     });
 
-    function attachTicketListeners(docRef, initialData) {
-      document.getElementById("queueNumber").textContent = String(initialData.queueNumber || 0).padStart(2, "0");
-      document.getElementById("displayPhone").textContent = initialData.phone;
-      document.getElementById("displayPartySize").textContent = initialData.partySize;
-      document.getElementById("displayCreatedTime").textContent = formatTimeStr(initialData.createdAt);
-      formView.style.display = "none";
-      ticketView.style.display = "block";
-
-      if (unsubscribeActiveTicket) {
-        unsubscribeActiveTicket();
-        unsubscribeActiveTicket = null;
+    function renderTicketStatus(data) {
+      document.getElementById("queueNumber").textContent = String(data.queueNumber || 0).padStart(2, "0");
+      document.getElementById("displayPhone").textContent = data.phone;
+      document.getElementById("displayPartySize").textContent = data.partySize;
+      if (data.createdAt) {
+        document.getElementById("displayCreatedTime").textContent = formatTimeStr(data.createdAt);
       }
 
-      let notified = false;
-      unsubscribeActiveTicket = onSnapshot(docRef, (docSnap) => {
-        if (!docSnap.exists()) return;
-        const data = docSnap.data();
-        document.getElementById("queueNumber").textContent = String(data.queueNumber || 0).padStart(2, "0");
-        document.getElementById("displayPartySize").textContent = data.partySize;
-        if (data.createdAt) {
-          document.getElementById("displayCreatedTime").textContent = formatTimeStr(data.createdAt);
-        }
+      const badge = document.getElementById("statusBadge");
+      const alertBox = document.getElementById("calledAlert");
 
-        const badge = document.getElementById("statusBadge");
-        const alertBox = document.getElementById("calledAlert");
-
-        if (data.status === "called") {
-          badge.textContent = "已叫號（請至櫃檯）";
-          badge.className = "status-badge status-called";
-          badge.style.background = "";
-          badge.style.color = "";
-          alertBox.style.display = "block";
-          if (!notified) {
-            notified = true;
-            playBeep();
-            if (navigator.vibrate) {
-              try { navigator.vibrate([300, 150, 300]); } catch (e) {}
-            }
+      if (data.status === "called") {
+        badge.textContent = "已叫號（請至櫃檯）";
+        badge.className = "status-badge status-called";
+        badge.style.background = "";
+        badge.style.color = "";
+        alertBox.style.display = "block";
+        if (!activeTicketNotified) {
+          activeTicketNotified = true;
+          playBeep();
+          if (navigator.vibrate) {
+            try { navigator.vibrate([300, 150, 300]); } catch (e) {}
           }
-        } else if (data.status === "seated") {
-          badge.textContent = "已入座";
-          badge.className = "status-badge";
-          badge.style.background = "#e4edd9";
-          badge.style.color = "#4e6e44";
-          alertBox.style.display = "none";
-        } else if (data.status === "skipped") {
-          badge.textContent = "已過號";
-          badge.className = "status-badge";
-          badge.style.background = "#f6e0dc";
-          badge.style.color = "#a64b3b";
-          alertBox.style.display = "none";
-        } else {
-          badge.textContent = "等待叫號中";
-          badge.className = "status-badge";
-          badge.style.background = "";
-          badge.style.color = "";
-          alertBox.style.display = "none";
         }
-      });
+      } else if (data.status === "seated") {
+        badge.textContent = "已入座";
+        badge.className = "status-badge";
+        badge.style.background = "#e4edd9";
+        badge.style.color = "#4e6e44";
+        alertBox.style.display = "none";
+      } else if (data.status === "skipped") {
+        badge.textContent = "已過號";
+        badge.className = "status-badge";
+        badge.style.background = "#f6e0dc";
+        badge.style.color = "#a64b3b";
+        alertBox.style.display = "none";
+      } else {
+        badge.textContent = "等待叫號中";
+        badge.className = "status-badge";
+        badge.style.background = "";
+        badge.style.color = "";
+        alertBox.style.display = "none";
+      }
+    }
 
-      activeTicketDocRef = docRef;
-      activeTicketNumber = initialData.queueNumber || 0;
+    function attachTicketListeners(ticketItem) {
+      activeTicketId = ticketItem.id;
+      activeTicketNumber = ticketItem.queueNumber || 0;
+      activeTicketNotified = ticketItem.status === "called";
+      formView.style.display = "none";
+      ticketView.style.display = "block";
+      renderTicketStatus(ticketItem);
       updateAheadDisplays();
     }
 
@@ -980,103 +887,6 @@
       updateAheadDisplays();
       location.reload();
     });
-
-    let isMidnightClearing = false;
-    async function runDailyResetIfNeeded() {
-      const { targetMark, todayTriggerMs, hasReachedTodayTrigger } = getResetScheduleInfo();
-      if (!hasReachedTodayTrigger || todayNotifiedMark === targetMark) return;
-
-      // 若快取顯示資料庫已經清除過此時間點，直接交給通知檢查處理，不再重複掃描
-      if (counterCache.lastClearedDate === targetMark) {
-        consumePendingClearNoticeIfAny();
-        return;
-      }
-
-      if (isMidnightClearing) return;
-      isMidnightClearing = true;
-      try {
-        const snap = await getDocs(queueCol);
-        let dbLastClearedMark = "";
-        let dbAdminNotified = false;
-        const deletions = [];
-
-        snap.forEach((d) => {
-          if (d.id === "_counter") {
-            const cData = d.data();
-            dbLastClearedMark = cData.lastClearedDate || "";
-            dbAdminNotified = Boolean(cData.adminNotified);
-            return;
-          }
-          const item = d.data();
-          const itemTimeMs =
-            typeof item.clickedAt === "number"
-              ? item.clickedAt
-              : item.createdAt && typeof item.createdAt.toMillis === "function"
-              ? item.createdAt.toMillis()
-              : 0;
-          if (itemTimeMs < todayTriggerMs) {
-            deletions.push(deleteDoc(d.ref));
-          }
-        });
-
-        // 若資料庫剛被其他裝置偷跑清除過，依目前是否在後台決定立刻通知或保留待通知
-        if (dbLastClearedMark === targetMark && deletions.length === 0) {
-          counterCache.lastClearedDate = targetMark;
-          counterCache.adminNotified = dbAdminNotified;
-          consumePendingClearNoticeIfAny();
-          return;
-        }
-
-        // 1. 刪除所有早於標記時間的舊資料
-        if (deletions.length > 0) {
-          await Promise.all(deletions);
-        }
-
-        // 2. 計數器歸零，並記錄「目前後台是否已當場看到通知」
-        const notifiedRightNow = Boolean(isAdminViewOpen);
-        await runTransaction(db, async (transaction) => {
-          const counterSnap = await transaction.get(counterDocRef);
-          const currentData = counterSnap.exists() ? counterSnap.data() : {};
-          const nextLastNumber =
-            currentData.dateKey === targetMark ? (currentData.lastNumber || 0) : 0;
-          transaction.set(
-            counterDocRef,
-            {
-              lastNumber: nextLastNumber,
-              dateKey: targetMark,
-              lastClearedDate: targetMark,
-              adminNotified: notifiedRightNow,
-              partialSoldOut: false
-            },
-            { merge: true }
-          );
-        });
-
-        counterCache.lastClearedDate = targetMark;
-        counterCache.adminNotified = notifiedRightNow;
-
-        if (notifiedRightNow) {
-          todayNotifiedMark = targetMark;
-          showAdminNewAlert(`✅ 已自動清除 ${targetMark.replace("_", " ")} 之前的候位資料，號碼牌已歸零`);
-        }
-      } catch (err) {
-        console.error("定時自動清除歸零失敗：", err);
-      } finally {
-        isMidnightClearing = false;
-      }
-    }
-
-    function scheduleExactMidnightReset() {
-      const { nextTriggerMs } = getResetScheduleInfo();
-      const waitMs = Math.max(200, nextTriggerMs - Date.now() + 200);
-      setTimeout(async () => {
-        await runDailyResetIfNeeded();
-        scheduleExactMidnightReset();
-      }, waitMs);
-    }
-
-    // 預約下一次精準時間點自動清除
-    scheduleExactMidnightReset();
 
     // 領取紙本號碼牌提醒對話框控制
     const paperTicketModal = document.getElementById("paperTicketModal");
@@ -1109,90 +919,48 @@
       submitBtn.disabled = true;
       submitBtn.textContent = "正在處理中...";
 
-      try {
-        // 1. 直接用記憶體中的即時快取檢查重複電話（0 毫秒，省去一次網路來回）
-        const existingItem = allQueuesCache.find(
-          (item) =>
-            item.phone === phone &&
-            (item.status === "waiting" || item.status === "called")
-        );
+     // 1. 直接檢查快取是否有重複電話
+      const existingItem = allQueuesCache.find(
+        (item) =>
+          item.phone === phone &&
+          (item.status === "waiting" || item.status === "called")
+      );
 
-        if (existingItem) {
-          const oldSize = Number(existingItem.partySize || 0);
-          const numStr = String(existingItem.queueNumber || 0).padStart(2, "0");
+      if (existingItem) {
+        const oldSize = Number(existingItem.partySize || 0);
+        const numStr = String(existingItem.queueNumber || 0).padStart(2, "0");
 
-          if (oldSize === partySize) {
-            attachTicketListeners(existingItem.ref, existingItem);
-            return;
-          }
-
+        if (oldSize === partySize) {
+          attachTicketListeners(existingItem);
+        } else {
           const wantUpdate = confirm(
-            `此電話已有號碼 ${numStr} 號（原 ${oldSize} 位），是否要直接將用餐人數修改為 ${partySize} 位？（號碼維持 ${numStr} 號，不重新列印）`
+            `此電話已有號碼 ${numStr} 號（原 ${oldSize} 位），是否要直接將用餐人數修改為 ${partySize} 位？（號碼維持 ${numStr} 號）`
           );
           if (wantUpdate) {
-            await updateDoc(existingItem.ref, { partySize });
-            attachTicketListeners(existingItem.ref, { ...existingItem, partySize });
+            socket.emit("update_queue", { id: existingItem.id, patch: { partySize } });
+            attachTicketListeners({ ...existingItem, partySize });
           } else {
-            attachTicketListeners(existingItem.ref, existingItem);
+            attachTicketListeners(existingItem);
           }
-          return;
         }
-
-        // 2. 若已過重置時間，於背景偷跑清除舊單（不 await 阻塞客人抽號，下方 Transaction 已會自動從 01 號起算）
-        runDailyResetIfNeeded();
-
-        // 確認完全沒有進行中的號碼，透過 Transaction 依「精準標記時間」重新從 01 號計數
-        const clickedAtMs = Date.now();
-        const newDocRef = doc(queueCol);
-        const { targetMark, hasReachedTodayTrigger } = getResetScheduleInfo();
-        const activeCounterKey = hasReachedTodayTrigger ? targetMark : "BEFORE_TODAY_RESET";
-
-        const queueNumber = await runTransaction(db, async (transaction) => {
-          const counterSnap = await transaction.get(counterDocRef);
-          const counterData = counterSnap.exists() ? counterSnap.data() : {};
-          const maxExistingNum = allQueuesCache.reduce(
-            (max, item) => Math.max(max, Number(item.queueNumber) || 0),
-            0
-          );
-          const baseNum = counterData.dateKey === activeCounterKey ? (counterData.lastNumber || 0) : 0;
-          // 只要場上還有未清除的資料，絕不重複從 01 號重算，直接接續現有最大號碼累加
-          const currentNum = Math.max(baseNum, maxExistingNum);
-          const nextNum = currentNum + 1;
-
-          transaction.set(
-            counterDocRef,
-            { lastNumber: nextNum, dateKey: activeCounterKey },
-            { merge: true }
-          );
-          transaction.set(newDocRef, {
-            queueNumber: nextNum,
-            phone,
-            partySize,
-            status: "waiting",
-            printed: false,
-            printedAt: null,
-            printError: null,
-            createdAt: serverTimestamp(),
-            clickedAt: clickedAtMs
-          });
-          return nextNum;
-        });
-
-        attachTicketListeners(newDocRef, {
-          queueNumber,
-          phone,
-          partySize,
-          status: "waiting",
-          createdAt: clickedAtMs
-        });
-        showPaperTicketNotice(queueNumber);
-      } catch (err) {
-        alert("送出失敗，請稍後再試：" + err.message);
-      } finally {
         isSubmittingQueue = false;
         submitBtn.disabled = false;
         submitBtn.textContent = "立即抽號";
+        return;
       }
+
+      // 2. 送給 Mac 伺服器抽號
+      socket.emit("submit_queue", { phone, partySize }, (res) => {
+        isSubmittingQueue = false;
+        submitBtn.disabled = false;
+        submitBtn.textContent = "立即抽號";
+        if (res && res.ok && res.item) {
+          attachTicketListeners(res.item);
+          showPaperTicketNotice(res.item.queueNumber);
+        } else {
+          alert("抽號失敗，請再試一次。");
+        }
+      });
     });
   </script>
 </body>
